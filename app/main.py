@@ -994,7 +994,7 @@ def export_project(
     if not links:
         raise HTTPException(status_code=404, detail="No links found for this project")
  
-    link_type_map = {lt.id: lt.inner for lt in db.query(LinkType).all()}
+    link_type_map = {lt.id: link_type_uri(lt) for lt in db.query(LinkType).all()}
     g = Graph()
     g.bind("skos", SKOS)
     g.bind("owl", OWL)
@@ -1018,7 +1018,7 @@ def export_project(
 import threading
 from collections import OrderedDict
  
-from app.matcher import DEFAULT_WEIGHTS, MatchConfig, Matcher, SIGNAL_GROUPS
+from app.matcher import DEFAULT_WEIGHTS, MatchConfig, Matcher, MatchTooLarge, SIGNAL_GROUPS
  
 _embedding_model = None
 _matchers: "OrderedDict[tuple, Matcher]" = OrderedDict()
@@ -1069,30 +1069,53 @@ def build_config(method: str, use_context: bool, structural_threshold: float, pr
         preferred_lang=PREFERRED_LANG,
     )
  
- 
+_matcher_build_locks: Dict[tuple, threading.Lock] = {}
+
 def get_matcher(db: Session, project: Project, cfg: MatchConfig, reverse: bool = False) -> Matcher:
+    
     file1, g1, file2, g2 = load_project_graphs(db, project)
-    if reverse:
-        g1, g2 = g2, g1
     key = (
-        project.id, reverse,
+        project.id,
         os.path.getmtime(triples_path_for(file1)), os.path.getmtime(triples_path_for(file2)),
         cfg.method, cfg.use_context, cfg.structural_threshold, cfg.propagation_iterations, cfg.candidate_floor,
         tuple(sorted(cfg.weights.items())),
     )
     with _matchers_lock:
-        if key in _matchers:
+        m = _matchers.get(key)
+        if m is not None:
             _matchers.move_to_end(key)
-            return _matchers[key]
-    model = get_embedding_model() if cfg.method in ("semantic", "hybrid") else None
-    m = Matcher(g1, g2, cfg, model)
-    with _matchers_lock:
-        _matchers[key] = m
-        while len(_matchers) > MATCHER_CACHE_SIZE:
-            _matchers.popitem(last=False)
-    return m
- 
- 
+        else:
+            build_lock = _matcher_build_locks.setdefault(key, threading.Lock())
+    if m is None:
+        with build_lock:  # a second request for the same thing waits here instead of computing it again
+            with _matchers_lock:
+                m = _matchers.get(key)
+            if m is None:
+                model = get_embedding_model() if cfg.method in ("semantic", "hybrid") else None
+                try:
+                    m = Matcher(g1, g2, cfg, model)
+                except MatchTooLarge as e:
+                    raise HTTPException(status_code=422, detail=str(e))
+                with _matchers_lock:
+                    _matchers[key] = m
+                    _matcher_build_locks.pop(key, None)
+                    while len(_matchers) > MATCHER_CACHE_SIZE:
+                        _matchers.popitem(last=False)
+    if not reverse:
+        return m
+    if getattr(m, "_reversed", None) is None:
+        m._reversed = m.transposed()      
+    return m._reversed
+
+
+def link_type_uri(lt: LinkType) -> Optional[str]:
+    """The predicate URI of a link type, whichever of the two columns holds it."""
+    for v in (lt.value, lt.inner):
+        if v and v.startswith("http"):
+            return v
+    return None
+
+
 def suggestions_path(project_id: int, method: str, node_uri: str) -> str:
     h = hashlib.sha1(node_uri.encode("utf-8")).hexdigest()[:12]
     return os.path.join(SUGGESTIONS_DIR, f"{project_id}_{method}_{h}.json")
@@ -1210,14 +1233,18 @@ class EvaluateRequest(BaseModel):
     use_project_links: bool = False             
     method: str = "hybrid"
     min_threshold: float = 0.6
+    use_context: bool = False
+    structural_threshold: float = 0.6
+    propagation_iterations: int = 2
     weights: Optional[Dict[str, float]] = None
- 
+
  
 @app.post("/projects/{project_id}/alignment/evaluate")
 def evaluate_alignment(project_id: int, req: EvaluateRequest, db: Session = Depends(get_db),
                        current_user: User = Depends(get_current_user)):
     project = get_viewable_project(db, project_id, current_user)
-    cfg = build_config(req.method, False, 0.6, 2, 0.35, json.dumps(req.weights) if req.weights else None)
+    cfg = build_config(req.method, req.use_context, req.structural_threshold, req.propagation_iterations, 0.35,
+                       json.dumps(req.weights) if req.weights else None)
     m = get_matcher(db, project, cfg)
  
     reference: List[Tuple[str, str]] = [tuple(p) for p in (req.pairs or []) if len(p) == 2]
@@ -1237,29 +1264,35 @@ class AcceptRequest(BaseModel):
     method: str = "hybrid"
     min_threshold: float = 0.8
     relations: Optional[List[str]] = None         
+    use_context: bool = False
+    structural_threshold: float = 0.6
+    propagation_iterations: int = 2
+    weights: Optional[Dict[str, float]] = None
  
  
 @app.post("/projects/{project_id}/alignment/accept")
 def accept_alignment(project_id: int, req: AcceptRequest, db: Session = Depends(get_db),
                      current_user: User = Depends(get_current_user)):
     project = get_owned_project(db, project_id, current_user)
-    cfg = build_config(req.method, False, 0.6, 2, 0.35, None)
+    cfg = build_config(req.method, req.use_context, req.structural_threshold, req.propagation_iterations, 0.35,
+                       json.dumps(req.weights) if req.weights else None)
     m = get_matcher(db, project, cfg)
- 
+
     type_for: Dict[str, int] = {}
     for lt in db.query(LinkType).all():
+        uri = link_type_uri(lt) or ""
         for rel in ("exactMatch", "closeMatch", "broadMatch", "narrowMatch", "relatedMatch"):
-            if (lt.inner or "").endswith(rel):
+            if uri.startswith(str(SKOS)) and uri.endswith(rel):
                 type_for.setdefault(rel, lt.id)
     if not type_for:
-        raise HTTPException(status_code=400, detail="No SKOS mapping link types found in link_types (need inner URIs ending in exactMatch, closeMatch, ...)")
+        raise HTTPException(status_code=400, detail="No SKOS mapping link types found in link_types (need a SKOS URI ending in exactMatch, closeMatch, ... in value or inner)")
  
     created, skipped = 0, []
     for p in m.global_alignment(req.min_threshold):
         rel = p["suggested_relation"]
         if req.relations and rel not in req.relations:
             continue
-        lt_id = type_for.get(rel) or type_for.get("closeMatch")
+        lt_id = type_for.get(rel)
         if not lt_id:
             skipped.append({"pair": [p["node1"], p["node2"]], "reason": f"no link type for {rel}"})
             continue

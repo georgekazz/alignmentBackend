@@ -50,6 +50,14 @@ def guess_lang(text: str, lang: Optional[str]) -> str:
     return "el" if _GREEK.search(text) else "en"
 
 
+def script_of(text: str) -> str:
+    return "greek" if _GREEK.search(text) else "latin"
+
+
+class MatchTooLarge(ValueError):
+    """The two vocabularies are too big for the in-memory matrices."""
+
+
 # Concept index
 LABEL_PROPS = (SKOS.prefLabel, SKOS.altLabel, SKOS.hiddenLabel, RDFS.label)
 MAPPING_PROPS = {
@@ -66,6 +74,7 @@ class Concept:
     uri: URIRef
     pref: str = ""
     labels: List[Tuple[str, str]] = field(default_factory=list) 
+    pref_norm: Set[str] = field(default_factory=set)   
     definition: str = ""
     notation: str = ""
     parents: Set[URIRef] = field(default_factory=set)
@@ -116,6 +125,9 @@ class ConceptIndex:
                 continue
             prefs = [(str(o), guess_lang(str(o), o.language if isinstance(o, Literal) else None)) for o in g.objects(s, SKOS.prefLabel)]
             c.pref = next((t for t, l in prefs if l == self.preferred_lang), prefs[0][0] if prefs else c.labels[0][0])
+            # no skos:prefLabel at all (plain RDFS/OWL file): rdfs:label plays that role
+            pref_texts = [t for t, _ in prefs] or [str(o) for o in g.objects(s, RDFS.label)] or [c.pref]
+            c.pref_norm = {normalize(t) for t in pref_texts} - {""}
             for prop in (SKOS.definition, SKOS.scopeNote, RDFS.comment):
                 v = g.value(s, prop)
                 if v:
@@ -139,8 +151,10 @@ class ConceptIndex:
         for c in self.concepts.values():
             c.ancestors = self._ancestors(c.uri)
             c.depth = len(c.ancestors)
-        for c in self.concepts.values():
-            c.subtree = 1 + sum(1 for d in self.concepts.values() if c.uri in d.ancestors)
+        # subtree size = 1 + number of descendants (one pass instead of concepts x concepts)
+        for d in list(self.concepts.values()):
+            for a in d.ancestors:
+                self.concepts[a].subtree += 1
 
     def _ancestors(self, uri: URIRef) -> Set[URIRef]:
         seen: Set[URIRef] = set()
@@ -170,10 +184,10 @@ class ConceptIndex:
         if c.definition:
             parts.append(c.definition[:400])
         if with_context:
-            ps = [self.concepts[p].pref for p in list(c.parents)[:2]]
+            ps = [self.concepts[p].pref for p in sorted(c.parents, key=str)[:2]]
             if ps:
                 parts.append("part of: " + ", ".join(ps))
-            cs = [self.concepts[x].pref for x in list(c.children)[:3]]
+            cs = [self.concepts[x].pref for x in sorted(c.children, key=str)[:3]]
             if cs:
                 parts.append("includes: " + ", ".join(cs))
         return ". ".join(parts)
@@ -212,13 +226,14 @@ SIGNAL_GROUPS = {
 class MatchConfig:
     method: str = "hybrid"                 
     weights: Dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
-    candidate_floor: float = 0.35          # min lexical-or-semantic score to compute structure
-    structural_threshold: float = 0.6      # neighbour pair counts as matched above this
-    propagation_iterations: int = 2        # similarity-flooding rounds
-    propagation_alpha: float = 0.7         # weight of base score vs propagated structure
+    candidate_floor: float = 0.35         
+    structural_threshold: float = 0.6     
+    propagation_iterations: int = 2       
+    propagation_alpha: float = 0.7        
     use_context: bool = False
-    existing_mapping_prior: float = 0.9    # score floor for pairs already linked by skos:*Match
+    existing_mapping_prior: float = 0.9    
     preferred_lang: str = "el"
+    max_cells: int = 25_000_000            
 
 
 class Matcher:
@@ -230,7 +245,13 @@ class Matcher:
         self.n, self.m = len(self.idx1.uris), len(self.idx2.uris)
         self.signals: Dict[str, np.ndarray] = {}
         self.available: Dict[str, np.ndarray] = {}   
-        self.exact = np.zeros((self.n, self.m), dtype=bool)
+        if self.n * self.m > config.max_cells:
+            raise MatchTooLarge(
+                f"These vocabularies are too large to match in memory ({self.n} x {self.m} concepts, "
+                f"limit {config.max_cells} pairs). Split them by branch or raise max_cells if the server has the RAM.")
+        self.exact = np.zeros((self.n, self.m), dtype=bool)      
+        self.alt_exact = np.zeros((self.n, self.m), dtype=bool)   
+        self.existing: Dict[Tuple[int, int], str] = {}
         self.score = np.zeros((self.n, self.m), dtype=np.float32)
         self.assignment: Dict[int, int] = {}
         self.assignment_rev: Dict[int, int] = {}
@@ -248,13 +269,16 @@ class Matcher:
         base = self._aggregate(structural=False)
         self.score = base.copy()
         cand = base >= cfg.candidate_floor
-        cand |= self.exact
+        cand |= self.exact | self.alt_exact
         self.stats["candidate_pairs"] = int(cand.sum())
-        for _ in range(max(1, cfg.propagation_iterations)):
+        for _ in range(max(0, cfg.propagation_iterations)):      # 0 = labels/meaning only, no hierarchy
             self._structural(cand)
             full = self._aggregate(structural=True)
             self.score = (cfg.propagation_alpha * full + (1 - cfg.propagation_alpha) * self.score).astype(np.float32)
-        self.score[self.exact] = np.maximum(self.score[self.exact], 0.95)
+       
+        ex, al = self.exact, self.alt_exact
+        self.score[ex] = 0.90 + 0.10 * self.score[ex]
+        self.score[al] = np.maximum(self.score[al], 0.80 + 0.10 * self.score[al])
         self._apply_existing_mappings()
         self.score = np.clip(self.score, 0.0, 1.0)
         self._assign()
@@ -272,21 +296,46 @@ class Matcher:
         langs2 = set()
         for c in self.idx2.concepts.values():
             langs2 |= c.langs
-        shared = langs & langs2
-        lang_pairs = [(l, l) for l in shared] if shared else [(None, None)]
+        shared = sorted(langs & langs2)
+        if shared:
+            groups = [("lang", l) for l in shared]
+        else:
+            # No common language tag. Strings are still comparable inside one alphabet
+            # (fr "Agriculture" / en "Agriculture"), never across (Greek vs Latin is noise
+            # that only drags the hybrid score down).
+            sc1 = {script_of(t) for c in self.idx1.concepts.values() for t in c.all_label_text}
+            sc2 = {script_of(t) for c in self.idx2.concepts.values() for t in c.all_label_text}
+            groups = [("script", x) for x in sorted(sc1 & sc2)]
+            self.stats["lexical_note"] = (
+                "The files share no label language; labels were compared by alphabet only."
+                if groups else
+                "The files share no label language or alphabet, so label spelling could not be compared. Use semantic or hybrid.")
 
-        for l1, l2 in lang_pairs:
-            rows, texts1 = [], []
+        def labels_in(c: Concept, group: Tuple[str, str]) -> List[str]:
+            kind, value = group
+            if kind == "lang":
+                return c.labels_for(value)
+            return [t for t in c.all_label_text if script_of(t) == value]
+
+        for group in groups:
+            rows, texts1, pref1 = [], [], []
             for i, u in enumerate(self.idx1.uris):
-                for t in (self.idx1.concepts[u].labels_for(l1) if l1 else self.idx1.concepts[u].all_label_text):
-                    rows.append(i); texts1.append(normalize(t))
-            cols, texts2 = [], []
+                c = self.idx1.concepts[u]
+                for t in labels_in(c, group):
+                    nt_ = normalize(t)
+                    if nt_:
+                        rows.append(i); texts1.append(nt_); pref1.append(nt_ in c.pref_norm)
+            cols, texts2, pref2 = [], [], []
             for j, u in enumerate(self.idx2.uris):
-                for t in (self.idx2.concepts[u].labels_for(l2) if l2 else self.idx2.concepts[u].all_label_text):
-                    cols.append(j); texts2.append(normalize(t))
+                c = self.idx2.concepts[u]
+                for t in labels_in(c, group):
+                    nt_ = normalize(t)
+                    if nt_:
+                        cols.append(j); texts2.append(nt_); pref2.append(nt_ in c.pref_norm)
             if not texts1 or not texts2:
                 continue
             rows_a, cols_a = np.array(rows), np.array(cols)
+            pref2_a = np.array(pref2)
             m_jw = process.cdist(texts1, texts2, scorer=JaroWinkler.similarity, workers=-1)
             m_ts = process.cdist(texts1, texts2, scorer=fuzz.token_set_ratio, workers=-1) / 100.0
             m_dc = _dice_matrix(texts1, texts2)
@@ -296,9 +345,12 @@ class Matcher:
                 np.maximum.at(jw[i], cols_a, m_jw[a])
                 np.maximum.at(ts[i], cols_a, m_ts[a])
                 np.maximum.at(dc[i], cols_a, m_dc[a])
-                hit = cols_a[m_ex[a]]
-                self.exact[i, hit] = True
+                same = m_ex[a]
+                self.alt_exact[i, cols_a[same]] = True
+                if pref1[a]:
+                    self.exact[i, cols_a[same & pref2_a]] = True
                 lex_avail[i, cols_a] = True
+        self.alt_exact &= ~self.exact
 
         self.signals["jaro_winkler"], self.available["jaro_winkler"] = jw, lex_avail
         self.signals["token_set"], self.available["token_set"] = ts, lex_avail
@@ -306,16 +358,12 @@ class Matcher:
 
         nt = np.zeros((n, m), np.float32)
         nt_avail = np.zeros((n, m), bool)
-        n1 = [self.idx1.concepts[u].notation for u in self.idx1.uris]
-        n2 = [self.idx2.concepts[u].notation for u in self.idx2.uris]
-        for i, a in enumerate(n1):
-            if not a:
-                continue
-            for j, b in enumerate(n2):
-                if b:
-                    nt_avail[i, j] = True
-                    if a == b:
-                        nt[i, j] = 1.0
+        n1 = np.array([self.idx1.concepts[u].notation for u in self.idx1.uris], dtype=object)
+        n2 = np.array([self.idx2.concepts[u].notation for u in self.idx2.uris], dtype=object)
+        has1, has2 = n1 != "", n2 != ""
+        if has1.any() and has2.any():
+            nt_avail = has1[:, None] & has2[None, :]
+            nt = ((n1[:, None] == n2[None, :]) & nt_avail).astype(np.float32)
         self.signals["notation"], self.available["notation"] = nt, nt_avail
 
     def _embed(self, texts: List[str]) -> np.ndarray:
@@ -383,13 +431,18 @@ class Matcher:
         pos1, pos2 = self.idx1.pos, self.idx2.pos
         thr = cfg.structural_threshold
 
+        row_has = S.max(axis=1) >= thr
+        col_has = S.max(axis=0) >= thr
+
         def set_match(a: Set[URIRef], b: Set[URIRef]) -> Tuple[float, bool]:
             if not a or not b:
                 return 0.0, False
-            ia = [pos1[x] for x in a if x in pos1]
-            ib = [pos2[x] for x in b if x in pos2]
-            if not ia or not ib:
+            ia = [pos1[x] for x in a if x in pos1 and row_has[pos1[x]]]
+            ib = [pos2[x] for x in b if x in pos2 and col_has[pos2[x]]]
+            if not ia and not ib:
                 return 0.0, False
+            if not ia or not ib:
+                return 0.0, True
             sub = S[np.ix_(ia, ib)]
             matched = (sub.max(axis=1) >= thr).sum() + (sub.max(axis=0) >= thr).sum()
             return float(matched / (len(ia) + len(ib))), True
@@ -418,6 +471,9 @@ class Matcher:
         keys = [k for k, w in cfg.weights.items() if w > 0 and k in self.signals]
         if cfg.method == "lexical":
             keys = [k for k in keys if k not in SIGNAL_GROUPS["semantic"]]
+        elif cfg.method == "semantic" and any(k in SIGNAL_GROUPS["semantic"] for k in keys):
+            # without this, "semantic" used exactly the same signals as "hybrid"
+            keys = [k for k in keys if k not in SIGNAL_GROUPS["lexical"]]
         if not structural:
             keys = [k for k in keys if k not in SIGNAL_GROUPS["structural"]]
         if not keys:
@@ -435,7 +491,7 @@ class Matcher:
 
     def _apply_existing_mappings(self) -> None:
         prior = self.cfg.existing_mapping_prior
-        self.existing: Dict[Tuple[int, int], str] = {}
+        self.existing = {}
         for i, u in enumerate(self.idx1.uris):
             for tgt, rel in self.idx1.concepts[u].mappings.items():
                 if tgt in self.idx2.pos:
@@ -471,6 +527,8 @@ class Matcher:
             return self.existing[(i, j)], 1.0, [f"already declared as skos:{self.existing[(i, j)]} in the data"]
         if self.exact[i, j]:
             reasons.append("identical label")
+        elif self.alt_exact[i, j]:
+            reasons.append("shares an alternative label")
         if sig.get("notation", 0) == 1:
             reasons.append("same notation code")
         if sig.get("label_embedding", 0) >= 0.85:
@@ -482,18 +540,21 @@ class Matcher:
         if sig.get("child", 0) >= self.cfg.structural_threshold:
             reasons.append("children are aligned")
 
-        # hierarchical relation: does the target's parent match the source, or vice-versa?
+        if self.exact[i, j]:
+            return "exactMatch", s, reasons
+
         S = self.score
-        tgt_parent_matches_src = any(S[i, self.idx2.pos[p]] >= 0.8 for p in c2.parents if p in self.idx2.pos)
-        src_parent_matches_tgt = any(S[self.idx1.pos[p], j] >= 0.8 for p in c1.parents if p in self.idx1.pos)
-        t1, t2 = set(tokens(c1.pref)), set(tokens(c2.pref))
-        if tgt_parent_matches_src or (t1 and t1 < t2):
+        via_tgt_parent = max((float(S[i, self.idx2.pos[p]]) for p in c2.parents if p in self.idx2.pos), default=0.0)
+        via_src_parent = max((float(S[self.idx1.pos[p], j]) for p in c1.parents if p in self.idx1.pos), default=0.0)
+        t1 = set(tokens(c1.pref, guess_lang(c1.pref, None)))
+        t2 = set(tokens(c2.pref, guess_lang(c2.pref, None)))
+        if (via_tgt_parent >= 0.8 and via_tgt_parent >= s) or (t1 and t1 < t2):
             reasons.append("target is more specific than source")
             return "narrowMatch", s, reasons
-        if src_parent_matches_tgt or (t2 and t2 < t1):
+        if (via_src_parent >= 0.8 and via_src_parent >= s) or (t2 and t2 < t1):
             reasons.append("target is broader than source")
             return "broadMatch", s, reasons
-        if self.exact[i, j] or s >= 0.9:
+        if s >= 0.9:
             return "exactMatch", s, reasons
         if s >= 0.7:
             return "closeMatch", s, reasons
@@ -506,6 +567,8 @@ class Matcher:
         c2 = self.idx2.concepts[self.idx2.uris[j]]
         rel, conf, reasons = self._explain(i, j)
         taken_by = self.assignment_rev.get(j)
+        if taken_by is not None and self.score[taken_by, j] <= self.score[i, j]:
+            taken_by = None        # only warn when the other source really fits this target better
         return {
             "node2": str(c2.uri),
             "label2": c2.pref,
@@ -514,6 +577,7 @@ class Matcher:
             "notation": c2.notation,
             "similarity": round(float(self.score[i, j]), 3),
             "is_exact_match": bool(self.exact[i, j]),
+            "shares_label": bool(self.alt_exact[i, j]),
             "suggested_relation": rel,
             "reasons": reasons,
             "in_global_alignment": self.assignment.get(i) == j,
@@ -521,6 +585,20 @@ class Matcher:
             "scores": {k: round(float(v[i, j]), 3) for k, v in self.signals.items() if self.available.get(k, np.ones_like(v, bool))[i, j]},
             "unavailable_signals": [k for k, av in self.available.items() if not av[i, j]],
         }
+
+    def transposed(self) -> "Matcher":
+        t = object.__new__(Matcher)
+        t.cfg, t.model = self.cfg, self.model
+        t.idx1, t.idx2 = self.idx2, self.idx1
+        t.n, t.m = self.m, self.n
+        t.signals = {k: v.T for k, v in self.signals.items()}
+        t.available = {k: v.T for k, v in self.available.items()}
+        t.exact, t.alt_exact, t.score = self.exact.T, self.alt_exact.T, self.score.T
+        t.assignment, t.assignment_rev = dict(self.assignment_rev), dict(self.assignment)
+        flip = {"broadMatch": "narrowMatch", "narrowMatch": "broadMatch"}
+        t.existing = {(j, i): flip.get(rel, rel) for (i, j), rel in self.existing.items()}
+        t._embed_cache, t.stats = self._embed_cache, self.stats
+        return t
 
     def suggestions_for(self, uri: URIRef, min_score: float, top_k: int) -> Dict[str, Any]:
         if uri not in self.idx1.pos:
@@ -578,8 +656,25 @@ class Matcher:
 
 
 def _dice_matrix(a: List[str], b: List[str]) -> np.ndarray:
+    A, B = [x.replace(" ", "") for x in a], [x.replace(" ", "") for x in b]
+    try:
+        from sklearn.feature_extraction.text import CountVectorizer
+        vec = CountVectorizer(analyzer="char", ngram_range=(2, 2), binary=True, lowercase=False)
+        X = vec.fit_transform(A + B)
+    except Exception:  # sklearn missing, or no string has two characters
+        return _dice_matrix_slow(A, B)
+    Xa, Xb = X[: len(A)], X[len(A):]
+    inter = np.asarray((Xa @ Xb.T).todense(), dtype=np.float32)
+    na = np.asarray(Xa.sum(axis=1), dtype=np.float32).ravel()
+    nb = np.asarray(Xb.sum(axis=1), dtype=np.float32).ravel()
+    den = na[:, None] + nb[None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where((na[:, None] > 0) & (nb[None, :] > 0), 2.0 * inter / den, 0.0)
+    return out.astype(np.float32)
+
+
+def _dice_matrix_slow(a: List[str], b: List[str]) -> np.ndarray:
     def bg(s: str) -> Set[str]:
-        s = s.replace(" ", "")
         return {s[i:i + 2] for i in range(len(s) - 1)}
     A, B = [bg(x) for x in a], [bg(x) for x in b]
     out = np.zeros((len(a), len(b)), np.float32)
