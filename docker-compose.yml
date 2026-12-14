@@ -13,8 +13,14 @@ services:
       DB_USER: root
       DB_PASSWORD: root
       DB_NAME: laravel
+      # Set a long random value in a .env file next to this compose file:
+      #   SECRET_KEY=...   (python -c "import secrets; print(secrets.token_urlsafe(48))")
+      SECRET_KEY: ${SECRET_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}   # empty = the built-in list in app/config.py
+      UPLOAD_DIR: /app/app/uploads
     volumes:
-      - uploads_data:/app/uploads
+      # must be the folder the app writes to (UPLOAD_DIR), or uploads vanish on every rebuild
+      - uploads_data:/app/app/uploads
 
 networks:
   shared_align_network:

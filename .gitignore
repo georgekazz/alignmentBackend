@@ -1,8 +1,10 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
 .env
 .idea/
 .vscode/
 *.db
+.pytest_cache/
 app/uploads/
